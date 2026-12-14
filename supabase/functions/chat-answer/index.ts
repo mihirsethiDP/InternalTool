@@ -19,7 +19,7 @@
 //   ANTHROPIC_API_KEY = <your sk-ant-… key>  (optional — when set, Claude runs
 //                       the reasoning-heavy modes: generate-flow, split-sections,
 //                       suggest-issues, match-issue; Groq is the automatic fallback)
-//   ANTHROPIC_MODEL   = claude-sonnet-4-5    (optional; this is the default)
+//   ANTHROPIC_MODEL   = claude-sonnet-5-5    (optional; this is the default)
 // =============================================================
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
@@ -42,7 +42,7 @@ interface Chunk {
 // Ask for it with { mode: "ping" }: guessing which copy of this file is
 // deployed cost us a debugging cycle when a stale paste kept routing spec
 // sheets to "other".
-const FN_BUILD = '2026-11-13-agent-qa';
+const FN_BUILD = '2026-12-14-sonnet-5-5-notemp';
 
 const SECTION_LABEL: Record<string, string> = {
   install_commission: 'Install & Commission', configure: 'Configure', inspect: 'Inspect',
@@ -199,7 +199,7 @@ async function groqComplete(system: string, user: string, key: string, model: st
 // Model ids Anthropic retires on a schedule, so the configured id is tried
 // first and these follow. A 404 / "not found" moves to the next; any other
 // failure (auth, quota, overload) stops — retrying would not help.
-const ANTHROPIC_FALLBACK_MODELS = ['claude-sonnet-5', 'claude-haiku-4-5-20251001', 'claude-sonnet-4-5'];
+const ANTHROPIC_FALLBACK_MODELS = ['claude-sonnet-5-5', 'claude-haiku-5-5'];
 let anthropicWorkingModel: string | null = null; // remembered per isolate
 
 async function anthropicComplete(system: string, user: string, key: string, model: string, maxTokens = 2000): Promise<string | null> {
@@ -222,7 +222,6 @@ async function anthropicOnce(system: string, user: string, key: string, model: s
         max_tokens: maxTokens,
         system,
         messages: [{ role: 'user', content: user }],
-        temperature: 0,
       }),
     });
     if (!res.ok) {
@@ -320,7 +319,7 @@ Deno.serve(async (req) => {
   // Optional: Claude for the reasoning-heavy modes (generation, splitting,
   // issue mapping) and as the fallback for the fast ones.
   const ANTHROPIC_API_KEY = Deno.env.get('ANTHROPIC_API_KEY') ?? '';
-  const ANTHROPIC_MODEL = Deno.env.get('ANTHROPIC_MODEL') ?? 'claude-sonnet-4-5';
+  const ANTHROPIC_MODEL = Deno.env.get('ANTHROPIC_MODEL') ?? 'claude-sonnet-5-5';
   const smartOpts = { anthropicKey: ANTHROPIC_API_KEY, anthropicModel: ANTHROPIC_MODEL, groqKey: GROQ_API_KEY ?? '', groqModel: MODEL };
 
   if (!SUPABASE_URL || !SERVICE_KEY) return json({ error: 'server not configured (supabase env)' }, 500);
@@ -740,7 +739,6 @@ Deno.serve(async (req) => {
       model: anthropicWorkingModel ?? ANTHROPIC_MODEL,
       max_tokens: 3000,
       system: sys,
-      temperature: 0,
       messages: [{ role: 'user', content: [
         { type: 'image', source: { type: 'base64', media_type: mediaType, data: b64 } },
         { type: 'text', text: `Transcribe this page${pageNo ? ` (page ${pageNo}${total ? ` of ${total}` : ''})` : ''} into Markdown.` },
