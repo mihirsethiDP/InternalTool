@@ -5,6 +5,7 @@ import { supabase } from '../lib/supabase';
 import { useAuth } from '../lib/auth';
 import { validateFlowDefinition, vagueSteps, type DiagnosticFlow, type FlowDefinition, type FlowNode, type EscalationContact } from '../lib/flows';
 import { createIssue, updateIssue, deleteIssue, linkFlow, unlinkFlow, swapRanks, type Issue, type IssueFlowLink } from '../lib/issues';
+import FlowBuilder, { scaffoldFlow } from './FlowBuilder';
 
 // Admin tab: ISSUE-centric view of the diagnostic knowledge base. Issues are
 // the user-side problem statements ("Reading fluctuating"); each maps to an
@@ -308,7 +309,7 @@ function IssuesBoard({ issues, links, flows, cats, onChanged, onArchive, onSave,
       {issues.map((iss) => (
         <IssueGroup key={iss.id} issue={iss}
           links={(linksByIssue.get(iss.id) ?? []).sort((a, b) => a.rank - b.rank)}
-          flowById={flowById} unmappedApproved={unmapped}
+          flowById={flowById} unmappedApproved={unmapped} cats={cats}
           onChanged={onChanged} onArchive={onArchive} onSave={onSave} />
       ))}
 
@@ -336,8 +337,8 @@ function IssuesBoard({ issues, links, flows, cats, onChanged, onArchive, onSave,
   );
 }
 
-function IssueGroup({ issue, links, flowById, unmappedApproved, onChanged, onArchive, onSave }: {
-  issue: any; links: IssueFlowLink[]; flowById: Map<string, any>; unmappedApproved: any[];
+function IssueGroup({ issue, links, flowById, unmappedApproved, cats, onChanged, onArchive, onSave }: {
+  issue: any; links: IssueFlowLink[]; flowById: Map<string, any>; unmappedApproved: any[]; cats: { id: string; name: string }[];
   onChanged: () => void; onArchive: (f: any) => void;
   onSave: (id: string, patch: { title: string; trigger_symptoms: string[]; definition: FlowDefinition }) => Promise<void>;
 }) {
@@ -348,6 +349,8 @@ function IssueGroup({ issue, links, flowById, unmappedApproved, onChanged, onArc
   const [viewFlow, setViewFlow] = useState<string | null>(null);
   const catName = (Array.isArray(issue.sensor_categories) ? issue.sensor_categories[0] : issue.sensor_categories)?.name;
   const liveCount = links.filter((l) => flowById.get(l.flow_id)?.status === 'approved').length;
+  const draftCount = links.filter((l) => flowById.get(l.flow_id)?.status === 'draft').length;
+  const [creating, setCreating] = useState(false);
 
   async function saveIssue() {
     await updateIssue(issue.id, { label: label.trim() || issue.label, aliases: aliases.split(',').map((a: string) => a.trim()).filter(Boolean) });
@@ -377,7 +380,7 @@ function IssueGroup({ issue, links, flowById, unmappedApproved, onChanged, onArc
           </div>
         </div>
         <span className={`shrink-0 text-[11px] rounded-full px-2 py-0.5 font-medium ${liveCount > 0 ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'}`}>
-          {liveCount > 0 ? `${liveCount} flow${liveCount === 1 ? '' : 's'}, ordered` : 'no live flows'}
+          {liveCount > 0 ? `${liveCount} flow${liveCount === 1 ? '' : 's'}, ordered` : draftCount > 0 ? `${draftCount} draft${draftCount === 1 ? '' : 's'} to review` : 'no fixes yet'}
         </span>
       </button>
 
@@ -399,7 +402,7 @@ function IssueGroup({ issue, links, flowById, unmappedApproved, onChanged, onArc
             </div>
           )}
 
-          {links.length === 0 && <div className="text-xs text-slate-400">No flows linked yet — map one below.</div>}
+          {links.length === 0 && <div className="text-xs text-slate-400">No fix for this issue yet — create one below.</div>}
           {links.map((l, i) => {
             const f = flowById.get(l.flow_id);
             if (!f) return null;
@@ -431,11 +434,135 @@ function IssueGroup({ issue, links, flowById, unmappedApproved, onChanged, onArc
             );
           })}
 
+          {/* Create a fix FOR this issue — by AI from the device's documentation,
+              or by hand. Either way it is linked here and starts as a draft. */}
+          {creating ? (
+            <NewFixEditor issue={issue} cats={cats} onCancel={() => setCreating(false)} onSaved={() => { setCreating(false); onChanged(); }} />
+          ) : (
+            <CreateFixBar issue={issue} cats={cats} onHand={() => setCreating(true)} onDone={onChanged} />
+          )}
+
           {unmappedApproved.length > 0 && (
             <LinkFlowSelect issueId={issue.id} candidates={unmappedApproved} onChanged={onChanged} />
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+// "Create fix" for one issue: generate it with AI from the documentation of
+// the issue's device type, or open the step builder.
+function CreateFixBar({ issue, cats, onHand, onDone }: { issue: any; cats: { id: string; name: string }[]; onHand: () => void; onDone: () => void }) {
+  const qc = useQueryClient();
+  const [catId, setCatId] = useState<string>(issue.sensor_category_id ?? '');
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  async function generate() {
+    if (!catId) { setNote('Pick the device type this fix is for.'); return; }
+    setBusy(true); setNote(null);
+    try {
+      const { data, error } = await supabase.functions.invoke('chat-answer', { body: { mode: 'generate-flow', issue_id: issue.id, category_id: catId } });
+      let msg: string | null = (data as any)?.error ?? (data as any)?.note ?? null;
+      if (error) { try { msg = (await (error as any).context.json()).error ?? error.message; } catch { msg = error.message; } }
+      const n = Array.isArray((data as any)?.flows) ? (data as any).flows.length : 0;
+      setNote(n > 0 ? 'Draft fix created and linked here. Review, classify and approve it under “Drafts”.' : (msg ?? 'Nothing generated.'));
+      qc.invalidateQueries({ queryKey: ['diagnostic-flows'] });
+      onDone();
+    } catch (e: any) {
+      setNote(`Generation failed (${e.message}).`);
+    }
+    setBusy(false);
+  }
+  return (
+    <div className="rounded-lg border border-dashed border-brand-300 bg-brand-50/40 px-3 py-2.5 space-y-2">
+      <div className="flex items-center gap-2 flex-wrap">
+        <span className="text-xs font-semibold text-brand-900">Create a fix for this issue</span>
+        {!issue.sensor_category_id && (
+          <select value={catId} onChange={(e) => setCatId(e.target.value)} className="rounded-md border border-slate-300 text-xs px-2 py-1">
+            <option value="">for which device type?</option>
+            {cats.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+        )}
+        <div className="ml-auto flex items-center gap-1.5">
+          <button onClick={generate} disabled={busy}
+            className="tap inline-flex items-center gap-1 rounded-md bg-brand-700 text-white px-2.5 py-1 text-xs font-semibold hover:bg-brand-800 disabled:opacity-60">
+            {busy ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />} {busy ? 'Generating…' : 'Generate with AI'}
+          </button>
+          <button onClick={onHand} className="tap inline-flex items-center gap-1 rounded-md border border-brand-300 bg-white text-brand-700 px-2.5 py-1 text-xs font-semibold hover:bg-brand-50">
+            <Pencil size={12} /> Build by hand
+          </button>
+        </div>
+      </div>
+      <div className="text-[11px] text-slate-500">AI builds it only from this device type’s approved documentation. Either way it starts as a draft linked to this issue.</div>
+      {note && <div className="text-[11px] rounded-md bg-white border border-brand-200 text-brand-800 px-2.5 py-1.5">{note}</div>}
+    </div>
+  );
+}
+
+// Build a fix by hand for one issue; saved as a DRAFT linked to the issue, so
+// it goes through the same review / classification as generated ones.
+function NewFixEditor({ issue, cats, onCancel, onSaved }: { issue: any; cats: { id: string; name: string }[]; onCancel: () => void; onSaved: () => void }) {
+  const qc = useQueryClient();
+  const { userId } = useAuth();
+  const [title, setTitle] = useState<string>(issue.label);
+  const [symptoms, setSymptoms] = useState<string>((issue.aliases ?? []).join(', '));
+  const [catId, setCatId] = useState<string>(issue.sensor_category_id ?? '');
+  const [modelId, setModelId] = useState<string>('');
+  const [def, setDef] = useState<FlowDefinition>(() => scaffoldFlow());
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const models = useQuery({
+    queryKey: ['models-in-cat', catId],
+    enabled: Boolean(catId),
+    queryFn: async () => ((await supabase.from('sensor_models').select('id, model_no, name, sensor_makes(name)').eq('category_id', catId).eq('is_general', false).order('model_no')).data ?? []) as any[],
+  });
+  const valid = validateFlowDefinition(def).ok;
+  async function save() {
+    if (!catId) { setErr('Pick the device type.'); return; }
+    setSaving(true); setErr(null);
+    const { data, error } = await supabase.from('diagnostic_flows').insert({
+      sensor_category_id: catId,
+      sensor_model_id: modelId || null,
+      title: title.trim() || issue.label,
+      trigger_symptoms: symptoms.split(',').map((x) => x.trim()).filter(Boolean),
+      definition: def,
+      status: 'draft',
+      created_by: userId,
+    }).select('id').single();
+    if (error || !data) { setErr(error?.message ?? 'Could not save.'); setSaving(false); return; }
+    await linkFlow(issue.id, (data as any).id);
+    qc.invalidateQueries({ queryKey: ['diagnostic-flows'] });
+    setSaving(false);
+    onSaved();
+  }
+  return (
+    <div className="rounded-lg border border-brand-300 bg-white px-3 py-3 space-y-2.5">
+      <div className="text-xs font-semibold text-brand-900">New fix for “{issue.label}”</div>
+      <input value={title} onChange={(e) => setTitle(e.target.value)} className="input w-full text-sm" placeholder="Fix title (the symptom, as a user says it)" />
+      <input value={symptoms} onChange={(e) => setSymptoms(e.target.value)} className="input w-full text-xs" placeholder="Other ways people say it, comma-separated (incl. Hinglish)" />
+      <div className="flex items-center gap-2 flex-wrap text-xs">
+        <select value={catId} onChange={(e) => { setCatId(e.target.value); setModelId(''); }} disabled={Boolean(issue.sensor_category_id)} className="rounded-md border border-slate-300 text-xs px-2 py-1 disabled:bg-slate-50">
+          <option value="">Device type…</option>
+          {cats.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+        </select>
+        <select value={modelId} onChange={(e) => setModelId(e.target.value)} disabled={!catId} className="rounded-md border border-slate-300 text-xs px-2 py-1">
+          <option value="">All makes &amp; models</option>
+          {(models.data ?? []).map((m: any) => {
+            const mk = Array.isArray(m.sensor_makes) ? m.sensor_makes[0] : m.sensor_makes;
+            return <option key={m.id} value={m.id}>{`${mk?.name ?? ''} ${m.model_no || m.name}`.trim()} only</option>;
+          })}
+        </select>
+      </div>
+      <FlowBuilder def={def} onChange={setDef} />
+      {err && <div className="text-[11px] text-red-700">{err}</div>}
+      <div className="flex gap-2">
+        <button onClick={save} disabled={saving || !valid || !catId}
+          className="tap inline-flex items-center gap-1 rounded-md bg-brand-700 text-white px-2.5 py-1 text-xs font-semibold hover:bg-brand-800 disabled:opacity-50">
+          {saving ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />} Save as draft
+        </button>
+        <button onClick={onCancel} className="tap inline-flex items-center gap-1 rounded-md border border-slate-300 text-slate-600 px-2.5 py-1 text-xs"><X size={12} /> Cancel</button>
+      </div>
     </div>
   );
 }
@@ -560,13 +687,9 @@ function FlowCard({ flow, live, onApprove, onArchive, onDelete, onRestore, onSav
             )
           )}
 
-          <FlowTree def={editing ? def : (flow.definition as FlowDefinition)} editing={editing} onNodeText={setNodeText} />
-
-          {editing && !validation.ok && (
-            <div className="text-[11px] text-red-600 rounded-lg bg-red-50 border border-red-200 px-2.5 py-1.5">
-              {validation.errors.slice(0, 3).join(' · ')}
-            </div>
-          )}
+          {editing
+            ? <FlowBuilder def={def} onChange={setDef} />
+            : <FlowTree def={flow.definition as FlowDefinition} onNodeText={setNodeText} />}
 
           {/* Field-readability lint — steps a technician couldn't follow with
               only the chat in front of them. */}

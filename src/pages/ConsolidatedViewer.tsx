@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useParams, useSearchParams, useNavigate, useLocation, Link } from 'react-router-dom';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -16,6 +16,8 @@ import { renderMarkdown, normalizeAnswerSteps } from '../lib/markdown';
 import RevisionHistory from '../components/RevisionHistory';
 import AnswerFeedback from '../components/AnswerFeedback';
 import type { SubmissionSection } from '../lib/types';
+import { useUpload } from '../components/UploadModal';
+import { removeApprovedSubmission } from '../lib/removeDocument';
 
 export const SECTION_ICON: Record<SubmissionSection, React.ReactNode> = {
   install_commission: <Plug size={15} strokeWidth={2} />,
@@ -60,8 +62,12 @@ export default function ConsolidatedViewer() {
   const [params] = useSearchParams();
   const nav = useNavigate();
   const location = useLocation();
-  const { profile } = useAuth();
+  const { profile, userId } = useAuth();
   const { t } = useTranslation();
+  const qc = useQueryClient();
+  const upload = useUpload();
+  const [busyDoc, setBusyDoc] = useState<string | null>(null);
+  const [docNote, setDocNote] = useState<string | null>(null);
   const initialQuery = params.get('q') ?? '';
   // The chat assistant deep-links to a specific work-type section.
   const initialSection = (params.get('section') as SubmissionSection | null) ?? null;
@@ -149,9 +155,10 @@ export default function ConsolidatedViewer() {
       if (!cdoc.data?.sensor_model_id) return [];
       const { data, error } = await supabase
         .from('document_submissions')
-        .select('id, title, storage_path, reviewed_at, page_count, document_types!document_submissions_type_id_fkey(label)')
+        .select('id, title, storage_path, reviewed_at, page_count, sensor_model_id, document_types!document_submissions_type_id_fkey(label, key)')
         .eq('sensor_model_id', cdoc.data.sensor_model_id)
         .eq('status', 'approved')
+        .is('deleted_at', null)
         .order('reviewed_at', { ascending: false });
       if (error) throw error;
       return data ?? [];
@@ -272,6 +279,36 @@ export default function ConsolidatedViewer() {
   function scrollToSection(s: SubmissionSection) {
     sectionRefs.current[s]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
+  // Admin: take an approved document out of the library (its text leaves the
+  // reference where that can be done exactly; it goes to the recycle bin).
+  async function removeDoc(doc: any) {
+    if (!confirm(`Remove "${doc.title}" from the library?
+
+Its text is taken out of this reference where possible, and the file moves to the recycle bin for 30 days. Restoring the file later does not put its text back.`)) return;
+    setBusyDoc(doc.id); setDocNote(null);
+    try {
+      const r = await removeApprovedSubmission(doc, userId);
+      setDocNote(
+        r.status === 'reverted' ? `Removed "${doc.title}". The reference is back to how it was before this document was approved.`
+        : r.status === 'blocks_removed' ? `Removed "${doc.title}" and the ${r.count} passage${r.count === 1 ? '' : 's'} it added.`
+        : r.status === 'manual' ? `Removed "${doc.title}". Its text was merged into the reference and other changes came after it, so it could not be taken out automatically — use Edit to remove it by hand (Revision history shows what it added).`
+        : `Removed "${doc.title}".`);
+      ['consolidated-sources', 'consolidated', 'consolidated-doc', 'review-queue', 'my-submissions'].forEach((k) => qc.invalidateQueries({ queryKey: [k] }));
+      qc.invalidateQueries();
+    } catch (e: any) {
+      setDocNote(`Couldn't remove it: ${e.message ?? e}`);
+    }
+    setBusyDoc(null);
+  }
+
+  // Admin: upload a corrected file for the same device and document type.
+  // The new file goes through review as usual; remove the old one after.
+  function replaceDoc(doc: any) {
+    const dt = Array.isArray(doc.document_types) ? doc.document_types[0] : doc.document_types;
+    setDocNote(`Upload the corrected file. After it is approved, remove "${doc.title}" here.`);
+    upload.open({ sensor_model_id: doc.sensor_model_id ?? undefined, type_key: dt?.key ?? undefined });
+  }
+
   async function openSource(storagePath: string | null) {
     if (!storagePath) return;
     const { data } = await supabase.storage.from('documents').createSignedUrl(storagePath, 600);
@@ -536,6 +573,9 @@ export default function ConsolidatedViewer() {
           {/* DOCUMENTS MODE: originals grouped by category */}
           {mode === 'docs' && (
             <>
+              {docNote && (
+                <div role="status" className="text-xs rounded-lg bg-brand-50 border border-brand-200 text-brand-800 px-3 py-2">{docNote}</div>
+              )}
               {docTypeGroups.length === 0 && (
                 <div className="card text-sm text-slate-500 text-center py-10">
                   {t('viewer.noDocs')}
@@ -552,8 +592,9 @@ export default function ConsolidatedViewer() {
                   </div>
                   <div className="p-3 grid grid-cols-1 md:grid-cols-2 gap-2">
                     {sourcesByDocType[label].map((doc: any) => (
-                      <button key={doc.id} onClick={() => openSource(doc.storage_path)}
-                              className="group flex items-start gap-2.5 text-left rounded-lg border border-slate-200 hover:border-brand-700 p-3 transition">
+                      <div key={doc.id} className="rounded-lg border border-slate-200 hover:border-brand-700 transition">
+                      <button onClick={() => openSource(doc.storage_path)}
+                              className="group w-full flex items-start gap-2.5 text-left p-3">
                         <span className="bg-brand-50 text-brand-700 rounded-md w-9 h-9 flex items-center justify-center shrink-0">
                           <FileText size={15} strokeWidth={2} />
                         </span>
@@ -565,6 +606,17 @@ export default function ConsolidatedViewer() {
                         </span>
                         <ExternalLink size={13} className="text-slate-300 group-hover:text-brand-700 transition shrink-0 mt-1" />
                       </button>
+                      {isAdmin(profile) && (
+                        <div className="flex items-center gap-3 px-3 pb-2.5 -mt-1">
+                          <button onClick={() => replaceDoc(doc)} disabled={busyDoc === doc.id}
+                            className="tap text-[11px] font-medium text-slate-500 hover:text-brand-700 disabled:opacity-50">Replace file</button>
+                          <button onClick={() => removeDoc(doc)} disabled={busyDoc === doc.id}
+                            className="tap text-[11px] font-medium text-slate-500 hover:text-red-600 disabled:opacity-50 inline-flex items-center gap-1">
+                            <Trash2 size={11} /> {busyDoc === doc.id ? 'Removing…' : 'Remove from library'}
+                          </button>
+                        </div>
+                      )}
+                      </div>
                     ))}
                   </div>
                 </section>

@@ -6,6 +6,7 @@ import SegmentedFilter from '../components/SegmentedFilter';
 import { supabase } from '../lib/supabase';
 import { useAuth, isAdmin } from '../lib/auth';
 import { softDeleteSubmission } from '../lib/recycleBin';
+import { removeApprovedSubmission } from '../lib/removeDocument';
 import PageHeader from '../components/PageHeader';
 import { useToast } from '../components/Toast';
 import type { SubmissionSection } from '../lib/types';
@@ -415,6 +416,9 @@ export function ReviewQueueDetail() {
             {s.reviewer_notes && <div className="text-xs text-slate-600"><strong>Note:</strong> {s.reviewer_notes}</div>}
             {(s.status === 'rejected' || s.status === 'changes_requested') && s.storage_path && (
               <button onClick={() => setDeleteOpen(true)} className="text-xs text-red-600 hover:underline">Move to recycle bin</button>
+            )}
+            {s.status === 'approved' && !s.deleted_at && (
+              <button onClick={() => setDeleteOpen(true)} className="text-xs text-red-600 hover:underline">Remove from library</button>
             )}
           </div>
         )}
@@ -911,9 +915,24 @@ function DeleteFileModal({ submission, onClose, onDone }: any) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
+  const approved = submission.status === 'approved';
+  const [note, setNote] = useState<string | null>(null);
   async function confirm() {
     setBusy(true); setErr(null);
     try {
+      if (approved) {
+        // Take its text out of the reference too (see lib/removeDocument).
+        const r = await removeApprovedSubmission(submission, userId);
+        qc.invalidateQueries();
+        if (r.status === 'manual') {
+          setNote('Removed. Its text was merged into the reference and other changes came after it, so it could not be taken out automatically — open the reference and use Edit to remove it (Revision history shows what it added).');
+          setBusy(false);
+          return;
+        }
+        toast.success(r.status === 'reverted' ? 'Removed — the reference is back to how it was before this document.' : 'Removed from the library.');
+        onDone();
+        return;
+      }
       await softDeleteSubmission(submission.id, userId);
       qc.invalidateQueries({ queryKey: ['review-queue'] });
       qc.invalidateQueries({ queryKey: ['review-queue-counts'] });
@@ -931,13 +950,22 @@ function DeleteFileModal({ submission, onClose, onDone }: any) {
     <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4" onClick={onClose}>
       <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 space-y-4" onClick={(e) => e.stopPropagation()}>
         <div>
-          <h3 className="text-lg font-bold">Move to recycle bin?</h3>
-          <p className="text-sm text-slate-500">The submission and its file move to Admin → Recycle bin, restorable for 30 days. After that they're removed for good. You can also delete forever from the bin.</p>
+          <h3 className="text-lg font-bold">{approved ? 'Remove from library?' : 'Move to recycle bin?'}</h3>
+          <p className="text-sm text-slate-500">{approved
+            ? 'Its text is taken out of the device reference where possible, and the file moves to Admin → Recycle bin for 30 days. Restoring the file later does not put its text back.'
+            : 'The submission and its file move to Admin → Recycle bin, restorable for 30 days. After that they’re removed for good. You can also delete forever from the bin.'}</p>
         </div>
         {err && <div className="text-sm text-red-700 bg-red-50 border border-red-100 rounded px-3 py-2">{err}</div>}
+        {note && <div className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded px-3 py-2">{note}</div>}
         <div className="flex justify-end gap-2">
-          <button onClick={onClose} className="btn-ghost">Cancel</button>
-          <button onClick={confirm} disabled={busy} className="btn bg-red-600 text-white hover:bg-red-700">{busy ? 'Moving…' : 'Move to recycle bin'}</button>
+          {note ? (
+            <button onClick={onDone} className="btn-primary">Close</button>
+          ) : (
+            <>
+              <button onClick={onClose} className="btn-ghost">Cancel</button>
+              <button onClick={confirm} disabled={busy} className="btn bg-red-600 text-white hover:bg-red-700">{busy ? (approved ? 'Removing…' : 'Moving…') : (approved ? 'Remove from library' : 'Move to recycle bin')}</button>
+            </>
+          )}
         </div>
       </div>
     </div>

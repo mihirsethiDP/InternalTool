@@ -42,7 +42,7 @@ interface Chunk {
 // Ask for it with { mode: "ping" }: guessing which copy of this file is
 // deployed cost us a debugging cycle when a stale paste kept routing spec
 // sheets to "other".
-const FN_BUILD = '2026-12-14-sonnet-5-5-notemp';
+const FN_BUILD = '2026-12-14-fix-per-issue';
 
 const SECTION_LABEL: Record<string, string> = {
   install_commission: 'Install & Commission', configure: 'Configure', inspect: 'Inspect',
@@ -489,7 +489,8 @@ Deno.serve(async (req) => {
   // approve; only approved flows ever reach the assistant.
   if (mode === 'generate-flow') {
     const docId = ((payload as any).consolidated_doc_id ?? '').toString();
-    if (!docId) return json({ error: 'consolidated_doc_id required' }, 400);
+    const issueId = ((payload as any).issue_id ?? '').toString();
+    if (!docId && !issueId) return json({ error: 'consolidated_doc_id or issue_id required' }, 400);
     const supabase = createClient(SUPABASE_URL, SERVICE_KEY);
 
     // Writes drafts via the service role (bypasses RLS) — enforce admin here.
@@ -498,6 +499,103 @@ Deno.serve(async (req) => {
     if (!who?.user) return json({ error: 'unauthorized' }, 401);
     const { data: prof } = await supabase.from('profiles').select('role').eq('id', who.user.id).maybeSingle();
     if ((prof as any)?.role !== 'admin') return json({ error: 'admin only' }, 403);
+
+    // ---- ISSUE MODE (2026-12-14, Nagendra): build ONE fix for an issue an
+    // admin chose, from all approved documentation of its device type, and
+    // link it to that issue only. Never invents issues.
+    if (issueId) {
+      const { data: iss } = await supabase.from('issues').select('id, label, aliases, sensor_category_id').eq('id', issueId).maybeSingle();
+      if (!iss) return json({ error: 'issue not found' }, 404);
+      const catId = ((iss as any).sensor_category_id ?? (payload as any).category_id ?? '').toString();
+      if (!catId) return json({ error: 'pick the device type this fix is for' }, 400);
+      const { data: catRow } = await supabase.from('sensor_categories').select('id, name').eq('id', catId).maybeSingle();
+      if (!catRow) return json({ error: 'device type not found' }, 404);
+      const { data: docs } = await supabase.from('consolidated_docs')
+        .select('id, content_markdown, sensor_models!inner(model_no, name, is_general, category_id, sensor_makes(name))')
+        .eq('sensor_models.category_id', catId).is('deleted_at', null).neq('content_markdown', '').limit(40);
+      const docList = ((docs ?? []) as any[]).filter((d) => (d.content_markdown ?? '').trim().length >= 200)
+        .sort((a, b) => (b.content_markdown.length - a.content_markdown.length));
+      if (docList.length === 0) return json({ flows: [], note: `There is no approved ${(catRow as any).name} documentation yet, so the AI has nothing to build from. Use "Build by hand" instead.` });
+      // Most relevant passages first: sections that talk about this problem.
+      const words = String((iss as any).label + ' ' + ((iss as any).aliases ?? []).join(' ')).toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 4);
+      const blocks: { score: number; text: string }[] = [];
+      for (const d of docList) {
+        const sm = Array.isArray(d.sensor_models) ? d.sensor_models[0] : d.sensor_models;
+        const mkn = (Array.isArray(sm?.sensor_makes) ? sm.sensor_makes[0] : sm?.sensor_makes)?.name ?? '';
+        const who2 = sm?.is_general ? `${(catRow as any).name} (general guidance)` : `${mkn} ${sm?.model_no || sm?.name || ''}`.trim();
+        for (const part of String(d.content_markdown).split(new RegExp('\\n(?=## )'))) {
+          const low = part.toLowerCase();
+          const score = words.reduce((n, w) => n + (low.includes(w) ? 1 : 0), 0) + (/troubleshoot|fault|error/.test(part.slice(0, 40)) ? 1 : 0);
+          blocks.push({ score, text: `### Source: ${who2}\n${part.slice(0, 4000)}` });
+        }
+      }
+      blocks.sort((a, b) => b.score - a.score);
+      let ctx = '';
+      for (const b of blocks) { if (ctx.length + b.text.length > 11000) continue; ctx += b.text + '\n\n'; }
+      const { data: skills2 } = await supabase.from('escalation_contacts').select('skill_key, label').eq('active', true).order('sort_order');
+      const skillKeys2 = [...new Set(((skills2 ?? []) as any[]).map((s) => s.skill_key))];
+      const skillStr2 = ((skills2 ?? []) as any[]).filter((s, i, a) => a.findIndex((x) => x.skill_key === s.skill_key) === i).map((s) => `${s.skill_key} (${s.label})`).join(', ') || 'vendor_support (Vendor support)';
+      const sys2 = [
+        'You design ONE diagnostic decision tree for a water/wastewater field technician, for ONE reported problem, strictly from the provided documentation.',
+        '- Base every check and action ONLY on the documentation. Do NOT invent steps, values, part names, menu paths or wiring.',
+        '- One short, concrete instruction per step: say WHERE and WHAT. Never point at another document. Expand abbreviations.',
+        '- Put safety first: if the documentation has warnings for this work (power, chemicals, opening a casing), the first step says them.',
+        '- When the documentation does not cover a branch, end it with an "escalate" node instead of guessing.',
+        '- Every question node needs 2+ options; every path ends in "resolve" or "escalate". 5-14 nodes.',
+        '- Do not ask which model the user has — that is already known before the fix starts. If steps differ by model, say which model each step is for.',
+        'Respond with strict JSON only.',
+      ].join('\n');
+      const user2 = [
+        `Device type: ${(catRow as any).name}`,
+        `The problem (as users report it): "${(iss as any).label}"${((iss as any).aliases ?? []).length ? ` — also said as: ${((iss as any).aliases as string[]).join('; ')}` : ''}`,
+        `Allowed escalation skill keys (use ONLY these): ${skillStr2}`,
+        '',
+        `Documentation:\n${ctx}`,
+        '',
+        'If the documentation has NOTHING about this problem, return {"flow":null,"reason":"<one sentence>"}.',
+        'Otherwise return strict JSON:',
+        '{"flow":{"title":"<the problem as a technician says it>","trigger_symptoms":["<3 to 6 other phrasings>"],',
+        ' "visit_required":<true|false>,"skill_required":"<anyone|specialist>",',
+        ' "definition":{"start":"n1","nodes":[',
+        '   {"id":"n1","kind":"action","text":"...","visit":"no_visit","skill":"anyone","next":"n2"},',
+        '   {"id":"n2","kind":"question","text":"...","options":[{"label":"Yes","next":"n3"},{"label":"No","next":"n4"}]},',
+        '   {"id":"n3","kind":"resolve","text":"..."},',
+        '   {"id":"n4","kind":"escalate","skill":"<allowed key>","text":"..."}]}}}',
+      ].join('\n');
+      const { raw: raw2 } = await smartComplete(sys2, user2, { ...smartOpts, maxTokens: 4000 });
+      const p2: any = extractJson(raw2);
+      const f2 = p2?.flow;
+      if (!f2) return json({ flows: [], note: p2?.reason ? `The documentation does not cover this problem: ${p2.reason} Use "Build by hand" instead.` : 'The AI could not build a fix from the documentation. Try "Build by hand".' });
+      const def2 = f2.definition;
+      const okDef = (def: any): boolean => {
+        if (!def || !Array.isArray(def.nodes) || def.nodes.length === 0 || def.nodes.length > 24) return false;
+        const ids = new Set<string>(); for (const n of def.nodes) { if (!n?.id || ids.has(n.id)) return false; ids.add(n.id); }
+        if (!def.start || !ids.has(def.start)) return false;
+        for (const n of def.nodes) {
+          if (!String(n.text ?? '').trim()) return false;
+          if (n.kind === 'question') { if (!Array.isArray(n.options) || n.options.length < 2) return false; for (const o of n.options) if (!o?.label || !ids.has(o.next)) return false; }
+          else if (n.kind === 'action') { if (!n.next || !ids.has(n.next)) return false; if (n.fail_next && !ids.has(n.fail_next)) return false; n.visit = n.visit === 'visit_required' ? 'visit_required' : 'no_visit'; n.skill = n.skill === 'specialist' ? 'specialist' : 'anyone'; }
+          else if (n.kind === 'escalate') { if (!n.skill || !skillKeys2.includes(n.skill)) n.skill = skillKeys2[0] ?? 'vendor_support'; }
+          else if (n.kind !== 'resolve') return false;
+        }
+        return true;
+      };
+      if (!okDef(def2)) return json({ flows: [], note: 'The AI produced a fix that does not hold together. Try again, or use "Build by hand".' });
+      const { data: ins2, error: insErr2 } = await supabase.from('diagnostic_flows').insert({
+        sensor_category_id: catId,
+        sensor_model_id: null,
+        title: String(f2.title ?? (iss as any).label).slice(0, 200).trim() || (iss as any).label,
+        trigger_symptoms: (Array.isArray(f2.trigger_symptoms) ? f2.trigger_symptoms : []).map((s: any) => String(s).slice(0, 160).trim()).filter(Boolean).slice(0, 8),
+        definition: { ...def2, proposed_classification: { visit_required: f2.visit_required === true, skill_required: f2.skill_required === 'specialist' ? 'specialist' : 'anyone' }, source_doc_ids: docList.slice(0, 10).map((d) => d.id) },
+        status: 'draft',
+        source_doc_id: null,
+        created_by: who.user.id,
+      }).select('*').single();
+      if (insErr2 || !ins2) { console.error('generate-flow (issue) insert error', insErr2); return json({ error: 'could not save the fix' }, 502); }
+      const { count } = await supabase.from('issue_flows').select('id', { count: 'exact', head: true }).eq('issue_id', issueId);
+      await supabase.from('issue_flows').insert({ issue_id: issueId, flow_id: (ins2 as any).id, rank: (count ?? 0) + 1 });
+      return json({ flows: [ins2] });
+    }
 
     const { data: cdoc, error: cErr } = await supabase
       .from('consolidated_docs')
@@ -562,7 +660,7 @@ Deno.serve(async (req) => {
       'Return strict JSON:',
       '{"flows":[{"title":"<symptom as the technician would say it>",',
       ' "trigger_symptoms":["<3 to 6 alternate phrasings, including vague ones like \'not working\' variants>"],',
-      ' "issue":{"existing_id":"<id from the issue list, or null>","new_label":"<short user-side problem statement if no existing issue fits, else null>","new_aliases":["<2 to 5 phrasings>"]},',
+      ' "issue":{"existing_id":"<id from the issue list that this flow fixes, or null if none fits>"},',
       ' "visit_required":<true if ANY step needs someone to travel to the plant; false if plant staff can do everything>,',
       ' "skill_required":"<anyone|specialist — the highest skill any step needs>",',
       ' "definition":{"start":"<node id>","nodes":[',
@@ -645,9 +743,10 @@ Deno.serve(async (req) => {
     await supabase.from('diagnostic_flows').delete()
       .eq('source_doc_id', docId).eq('status', 'draft').lt('created_at', stamp);
 
-    // Link each draft to its issue: an existing one when the model matched it,
-    // else create the proposed issue (idempotent per category+label). Ranked
-    // at the end of the issue's queue; admins reorder in the Issues panel.
+    // Link each draft to the existing issue the model matched. Issues are the
+    // admins' list (Nagendra, 2026-12-14): this mode never creates one. A
+    // draft that fits no issue stays unlinked, and after approval it shows in
+    // "Live flows not linked to any issue" for an admin to map.
     for (let i = 0; i < flows.length; i++) {
       const f = flows[i];
       const row = (inserted ?? []).find((r: any) => r.title === f.title);
@@ -655,18 +754,6 @@ Deno.serve(async (req) => {
       let issueId: string | null = null;
       const ex = f.issue?.existing_id && issueList.find((x) => x.id === f.issue.existing_id);
       if (ex) issueId = ex.id;
-      else if (f.issue?.new_label) {
-        const label = String(f.issue.new_label).slice(0, 160).trim();
-        const aliases = Array.isArray(f.issue.new_aliases)
-          ? f.issue.new_aliases.map((a: any) => String(a).slice(0, 160).trim()).filter(Boolean).slice(0, 6)
-          : [];
-        if (label) {
-          const { data: iss } = await supabase.from('issues')
-            .upsert({ sensor_category_id: cat.id, label, aliases, created_by: who.user.id }, { onConflict: 'sensor_category_id,label', ignoreDuplicates: false })
-            .select('id').maybeSingle();
-          issueId = (iss as any)?.id ?? null;
-        }
-      }
       if (issueId) {
         const { count } = await supabase.from('issue_flows').select('id', { count: 'exact', head: true }).eq('issue_id', issueId);
         await supabase.from('issue_flows')
@@ -1059,6 +1146,20 @@ Deno.serve(async (req) => {
       const { data: doc } = await supabase.from('consolidated_docs')
         .select('content_markdown').eq('id', (flow as any).source_doc_id).maybeSingle();
       md = ((doc as any)?.content_markdown ?? '').slice(0, 9000);
+    } else {
+      // Fixes built per issue or by hand have no single source document:
+      // ground the rewrite in the documents the generator used, else in the
+      // device type's references.
+      const ids: string[] = Array.isArray((flow as any).definition?.source_doc_ids) ? (flow as any).definition.source_doc_ids : [];
+      let q = supabase.from('consolidated_docs').select('content_markdown').is('deleted_at', null).limit(5);
+      if (ids.length) q = q.in('id', ids);
+      else {
+        const { data: f2 } = await supabase.from('diagnostic_flows').select('sensor_category_id').eq('id', flowId).maybeSingle();
+        const { data: ms } = await supabase.from('sensor_models').select('id').eq('category_id', (f2 as any)?.sensor_category_id ?? '').limit(100);
+        q = q.in('sensor_model_id', ((ms ?? []) as any[]).map((m) => m.id));
+      }
+      const { data: docs } = await q;
+      md = ((docs ?? []) as any[]).map((d) => d.content_markdown ?? '').join('\n\n').slice(0, 9000);
     }
     const nodes = ((flow as any).definition?.nodes ?? []) as any[];
     if (nodes.length === 0) return json({ error: 'flow has no steps' }, 400);
@@ -1707,7 +1808,10 @@ Deno.serve(async (req) => {
 
   // The model may return the refusal sentence verbatim. That is a not-found,
   // not a grounded answer — saying otherwise attaches sources to a non-answer.
-  if (/isn.?ts+documenteds+yet/i.test(answer)) {
+  // (The pattern used to read `isn.?ts+documenteds+yet` — its \s escapes had
+  // been lost, so it never matched and refusals were returned as answers
+  // with sources attached. The client caught them; now the server does too.)
+  if (/isn.?t\s+documented\s+yet/i.test(answer)) {
     return json({ answer: null, grounded: false, citations: [] });
   }
   return json({ answer: answer.trim(), grounded: true, citations });
