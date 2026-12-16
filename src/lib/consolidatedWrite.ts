@@ -54,6 +54,11 @@ export async function writeConsolidated(opts: {
   const oldIds = (oldChunks ?? []).map((c: { id: string }) => c.id);
   if (oldIds.length) await supabase.from('consolidated_doc_chunks').delete().in('id', oldIds);
 
+  // Semantic search (migration 061): the new passages need meaning vectors.
+  // Fire and forget — word search finds them meanwhile, and any passage
+  // missed here is picked up by the next run of the backfill.
+  void embedReference(docId);
+
   // Record a revision snapshot (best-effort; never block the write on it)
   try {
     await supabase.from('consolidated_doc_revisions').insert({
@@ -67,7 +72,20 @@ export async function writeConsolidated(opts: {
   }
 }
 
-export type DiffLine = { t: 'ctx' | 'add' | 'del'; line: string };
+/** Ask the edge function to embed a reference's passages, a batch at a time. Never throws. */
+export async function embedReference(docId: string): Promise<void> {
+  try {
+    // Small batches: the model's CPU counts against the edge worker's
+    // per-request limit. 80 rounds x 4 covers the largest reference.
+    for (let round = 0; round < 80; round++) {
+      const { data, error } = await supabase.functions.invoke('chat-answer', { body: { mode: 'embed-chunks', doc_id: docId, limit: 4, budget_ms: 1200 } });
+      if (error || !data || (data as any).error) return;
+      if (!(data as any).missing || !(data as any).embedded) return;
+    }
+  } catch { /* word search still works */ }
+}
+
+export type DiffLine ={ t: 'ctx' | 'add' | 'del'; line: string };
 
 /** Line-level diff via LCS. Small docs only — O(m*n). */
 export function lineDiff(oldText: string, newText: string): DiffLine[] {

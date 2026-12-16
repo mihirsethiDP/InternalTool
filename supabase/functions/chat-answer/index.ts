@@ -42,7 +42,31 @@ interface Chunk {
 // Ask for it with { mode: "ping" }: guessing which copy of this file is
 // deployed cost us a debugging cycle when a stale paste kept routing spec
 // sheets to "other".
-const FN_BUILD = '2026-12-14-fix-per-issue';
+const FN_BUILD = '2026-12-15-semantic-small-batches';
+
+// ---------- Semantic search (2026-12-14, migration 061) ----------
+// gte-small runs inside the Supabase edge runtime: 384-number vectors, no
+// outside provider, no key, no per-call cost. Passages are embedded by the
+// 'embed-chunks' mode; questions are embedded at answer time. If the runtime
+// does not offer the model, every caller falls back to word search alone.
+// deno-lint-ignore no-explicit-any
+const SupabaseAI = (globalThis as any).Supabase?.ai;
+// deno-lint-ignore no-explicit-any
+let embedSession: any = null;
+async function embed(text: string): Promise<number[] | null> {
+  if (!SupabaseAI) return null;
+  try {
+    embedSession ??= new SupabaseAI.Session('gte-small');
+    // gte-small reads ~512 tokens; longer passages are judged on their start.
+    const out = await embedSession.run(text.slice(0, 2000), { mean_pool: true, normalize: true });
+    const v = Array.from(out as ArrayLike<number>);
+    return v.length === 384 ? v : null;
+  } catch (e) {
+    console.error('embed failed', e);
+    return null;
+  }
+}
+const vecLiteral = (v: number[]) => `[${v.map((x) => x.toFixed(6)).join(',')}]`;
 
 const SECTION_LABEL: Record<string, string> = {
   install_commission: 'Install & Commission', configure: 'Configure', inspect: 'Inspect',
@@ -298,6 +322,7 @@ Deno.serve(async (req) => {
     : payload.mode === 'flow-reply' ? 'flow-reply'
     : payload.mode === 'ping' ? 'ping'
     : payload.mode === 'ocr-page' ? 'ocr-page'
+    : payload.mode === 'embed-chunks' ? 'embed-chunks'
     : 'docs';
 
   const SUPABASE_URL = Deno.env.get('SUPABASE_URL');
@@ -791,6 +816,44 @@ Deno.serve(async (req) => {
       anthropic: { ok: Boolean(a), model: anthropicWorkingModel ?? ANTHROPIC_MODEL, ms: t1 - t0, error: a ? null : aErr },
       groq: { ok: Boolean(g), model: MODEL, ms: Date.now() - t1, error: g ? null : gErr },
     } });
+  }
+
+  // ---------- EMBED-CHUNKS MODE: give library passages their meaning vector ----------
+  // Uploaders and admins (anyone whose approval or edit rewrites a reference).
+  // Fills passages whose vector is missing, oldest first, within a time budget
+  // so the worker never hits its CPU limit; the caller repeats until
+  // `missing` is 0. { doc_id } limits it to one reference (after a write).
+  if (mode === 'embed-chunks') {
+    const supabase = createClient(SUPABASE_URL, SERVICE_KEY);
+    const token = (req.headers.get('Authorization') ?? '').replace(new RegExp('^Bearer' + String.fromCharCode(92) + 's+', 'i'), '');
+    const { data: who } = await supabase.auth.getUser(token);
+    if (!who?.user) return json({ error: 'unauthorized' }, 401);
+    const { data: prof } = await supabase.from('profiles').select('role').eq('id', who.user.id).maybeSingle();
+    if (!['admin', 'uploader'].includes((prof as any)?.role)) return json({ error: 'admins and uploaders only' }, 403);
+    if (!SupabaseAI) return json({ error: 'the embedding model is not available in this runtime' }, 501);
+    const docId = (payload as any).doc_id ? String((payload as any).doc_id) : null;
+    // The model's CPU counts against the worker's per-request limit: a batch
+    // with an 8 s budget died with WORKER_RESOURCE_LIMIT after ~21 passages
+    // (2026-12-15). Small batches; the caller can tune both without a redeploy.
+    const limit = Math.max(1, Math.min(30, Number((payload as any).limit) || 6));
+    const budgetMs = Math.max(300, Math.min(6000, Number((payload as any).budget_ms) || 1500));
+    let q = supabase.from('consolidated_doc_chunks').select('id, chunk_text').is('embedding', null).order('created_at', { ascending: true }).limit(limit);
+    if (docId) q = q.eq('consolidated_doc_id', docId);
+    const { data: rows, error } = await q;
+    if (error) return json({ error: `could not read passages: ${error.message}` }, 500);
+    const t0 = Date.now();
+    let done = 0, failed = 0;
+    for (const r of (rows ?? []) as { id: string; chunk_text: string }[]) {
+      if (Date.now() - t0 > budgetMs) break;
+      const v = await embed(String(r.chunk_text ?? ''));
+      if (!v) { failed++; continue; }
+      const { error: uErr } = await supabase.from('consolidated_doc_chunks').update({ embedding: vecLiteral(v) }).eq('id', r.id);
+      if (uErr) failed++; else done++;
+    }
+    let mq = supabase.from('consolidated_doc_chunks').select('id', { count: 'exact', head: true }).is('embedding', null);
+    if (docId) mq = mq.eq('consolidated_doc_id', docId);
+    const { count } = await mq;
+    return json({ embedded: done, failed, missing: count ?? null, ms: Date.now() - t0 });
   }
 
   // ---------- TRANSCRIBE MODE: speech → text via Whisper ----------
@@ -1726,9 +1789,39 @@ Deno.serve(async (req) => {
       for (const r of rows) { const k = `${r.document_id}|tds|${String(r.chunk_text).slice(0, 80)}`; const v = cand.get(k); if (v) v.cover += 1; }
     }
   }
-  const chunks = [...cand.values()]
-    .sort((a, b) => (b.cover - a.cover) || (Number(b.inAll) - Number(a.inAll)) || ((b as any).rank - (a as any).rank))
-    .slice(0, 8) as Chunk[];
+  const wordRanked = [...cand.values()]
+    .sort((a, b) => (b.cover - a.cover) || (Number(b.inAll) - Number(a.inAll)) || ((b as any).rank - (a as any).rank));
+
+  // Semantic search (migration 061). The question's meaning vector finds the
+  // closest passages in the same scope; the two lists are merged by
+  // reciprocal rank (a passage high in either list rises, one high in both
+  // rises most). { retrieval: 'keyword' } skips it — the test set uses that
+  // to measure the difference. Any failure here = word search alone.
+  let chunks = wordRanked.slice(0, 8) as Chunk[];
+  const retrieval = (payload as any).retrieval === 'keyword' ? 'keyword' : 'hybrid';
+  if (retrieval === 'hybrid') {
+    const qv = await embed(query);
+    const sem = qv ? await supabase.rpc('chat_retrieve_semantic', { q_embedding: vecLiteral(qv), p_sensor_model_id: sensorModelId, p_category_id: categoryId, p_limit: 10 }) : null;
+    if (sem?.error) console.error('chat_retrieve_semantic error', sem.error);
+    const semRows = ((sem?.data ?? []) as Chunk[]).filter((c) => {
+      const text = String(c.chunk_text ?? '');
+      // gte-small scores almost anything ≥0.7; below ~0.78 is noise for this library.
+      return !TOC.test(text) && text.replace(/\[Page \d+\]/g, '').trim().length >= 60 && c.rank >= 0.78;
+    });
+    if (semRows.length) {
+      const keyOf = (c: Chunk) => `${c.document_id}|${c.section}|${String(c.chunk_text).slice(0, 80)}`;
+      const K = 8;
+      const score = new Map<string, { c: Chunk; s: number }>();
+      wordRanked.slice(0, 20).forEach((c, i) => score.set(keyOf(c), { c, s: 1 / (K + i + 1) }));
+      semRows.forEach((c, i) => {
+        const k = keyOf(c);
+        const prev = score.get(k);
+        if (prev) prev.s += 1 / (K + i + 1);
+        else score.set(k, { c, s: 1 / (K + i + 1) });
+      });
+      chunks = [...score.values()].sort((a, b) => b.s - a.s).slice(0, 8).map((x) => x.c);
+    }
+  }
 
   if (chunks.length === 0) {
     // Nothing in the library — let the client show its "not documented" fallback.
