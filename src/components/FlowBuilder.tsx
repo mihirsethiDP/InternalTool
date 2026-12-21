@@ -78,14 +78,20 @@ export default function FlowBuilder({ def, onChange }: { def: FlowDefinition; on
     onChange({ ...def, nodes: def.nodes.map((x) => (x.id === n.id ? base : x)) });
   }
 
-  function addStep(kind: FlowNodeKind) {
-    const id = nextId(def);
+  function blankStep(kind: FlowNodeKind, id: string): FlowNode {
     const n: FlowNode = { id, kind, text: '' };
     if (kind === 'question') n.options = [{ label: 'Yes', next: '' }, { label: 'No', next: '' }];
     if (kind === 'action') n.next = '';
     if (kind === 'escalate') n.skill = skills.data?.[0]?.key ?? 'vendor_support';
     if (kind === 'resolve') n.text = 'Fixed.';
-    onChange({ ...def, nodes: [...def.nodes, n] });
+    return n;
+  }
+  // A fix whose every step was deleted has no start; the first step added becomes it.
+  const startOr = (fallback: string) => (def.nodes.some((n) => n.id === def.start) ? def.start : fallback);
+
+  function addStep(kind: FlowNodeKind) {
+    const id = nextId(def);
+    onChange({ ...def, start: startOr(id), nodes: [...def.nodes, blankStep(kind, id)] });
   }
 
   function removeStep(id: string) {
@@ -106,11 +112,32 @@ export default function FlowBuilder({ def, onChange }: { def: FlowDefinition; on
     update(n.id, { options: opts });
   }
 
-  const target = (value: string | undefined, onPick: (v: string) => void, self: string, placeholder: string) => (
-    <select value={value ?? ''} onChange={(e) => onPick(e.target.value)}
-      className={`rounded-md border text-xs px-2 py-1 min-w-0 max-w-full ${value ? 'border-slate-300' : 'border-red-300 bg-red-50'}`}>
+  // "goes to…" picker. Besides the existing steps it offers "New step" entries
+  // (Mihir, 2026-12-21: with two steps there was nothing to point "When done"
+  // at — you had to add a step at the bottom, then come back and link it).
+  // Picking one creates the step AND links to it in a single change.
+  const target = (value: string | undefined, patchFor: (v: string) => Partial<FlowNode>, self: string, placeholder: string, required = true) => (
+    <select value={value ?? ''} aria-label="Goes to"
+      onChange={(e) => {
+        const v = e.target.value;
+        if (!v.startsWith('new:')) { update(self, patchFor(v)); return; }
+        const id = nextId(def);
+        const made = blankStep(v.slice(4) as FlowNodeKind, id);
+        onChange({ ...def, start: startOr(self), nodes: [...def.nodes.map((x) => (x.id === self ? ({ ...x, ...patchFor(id) } as FlowNode) : x)), made] });
+      }}
+      className={`rounded-md border text-xs px-2 py-1 min-w-0 max-w-full ${value || !required ? 'border-slate-300' : 'border-red-300 bg-red-50'}`}>
       <option value="">{placeholder}</option>
-      {nodes.filter((x) => x.id !== self).map((x) => <option key={x.id} value={x.id}>{describe(x)}</option>)}
+      {nodes.some((x) => x.id !== self) && (
+        <optgroup label="An existing step">
+          {nodes.filter((x) => x.id !== self).map((x) => <option key={x.id} value={x.id}>{describe(x)}</option>)}
+        </optgroup>
+      )}
+      <optgroup label="A new step">
+        <option value="new:action">+ New “Do” step (something to do next)</option>
+        <option value="new:question">+ New “Ask” step (a question)</option>
+        <option value="new:resolve">+ New “Fixed” step (problem solved, ends here)</option>
+        <option value="new:escalate">+ New “Get help” step (call someone, ends here)</option>
+      </optgroup>
     </select>
   );
 
@@ -118,7 +145,9 @@ export default function FlowBuilder({ def, onChange }: { def: FlowDefinition; on
     <div className="space-y-2.5">
       <div className="flex items-center gap-2 flex-wrap text-xs">
         <span className="text-slate-600">Starts at</span>
-        <select value={def.start} onChange={(e) => onChange({ ...def, start: e.target.value })} className="rounded-md border border-slate-300 text-xs px-2 py-1">
+        <select value={nodes.some((n) => n.id === def.start) ? def.start : ''} onChange={(e) => onChange({ ...def, start: e.target.value })}
+          className={`rounded-md border text-xs px-2 py-1 ${nodes.some((n) => n.id === def.start) ? 'border-slate-300' : 'border-red-300 bg-red-50'}`}>
+          {!nodes.some((n) => n.id === def.start) && <option value="">choose the first step…</option>}
           {nodes.map((n) => <option key={n.id} value={n.id}>{describe(n)}</option>)}
         </select>
       </div>
@@ -134,6 +163,7 @@ export default function FlowBuilder({ def, onChange }: { def: FlowDefinition; on
               <select value={n.kind} onChange={(e) => setKind(n, e.target.value as FlowNodeKind)} aria-label="Step type" className="rounded-md border border-slate-300 text-[11px] px-1.5 py-0.5">
                 {(Object.keys(KIND) as FlowNodeKind[]).map((k) => <option key={k} value={k}>{KIND[k].label} — {KIND[k].hint}</option>)}
               </select>
+              {n.id === def.start && <span className="text-[10px] text-emerald-700">starts here</span>}
               {unreachable.has(n.id) && <span className="text-[10px] text-amber-700">no step leads here yet</span>}
               <button onClick={() => removeStep(n.id)} aria-label="Delete step" className="tap ml-auto text-slate-400 hover:text-red-600"><Trash2 size={13} /></button>
             </div>
@@ -148,7 +178,7 @@ export default function FlowBuilder({ def, onChange }: { def: FlowDefinition; on
                     <input value={o.label} onChange={(e) => update(n.id, { options: n.options!.map((x, k) => (k === i ? { ...x, label: e.target.value } : x)) })}
                       placeholder="Answer button" className="input text-xs py-1 w-40" />
                     <span className="text-[11px] text-slate-400">→</span>
-                    {target(o.next, (v) => update(n.id, { options: n.options!.map((x, k) => (k === i ? { ...x, next: v } : x)) }), n.id, 'goes to…')}
+                    {target(o.next, (v) => ({ options: n.options!.map((x, k) => (k === i ? { ...x, next: v } : x)) }), n.id, 'goes to…')}
                     <button onClick={() => moveOption(n, i, -1)} disabled={i === 0} aria-label="Move up" className="tap text-slate-400 hover:text-brand-700 disabled:opacity-30"><ArrowUp size={12} /></button>
                     <button onClick={() => moveOption(n, i, 1)} disabled={i === (n.options?.length ?? 0) - 1} aria-label="Move down" className="tap text-slate-400 hover:text-brand-700 disabled:opacity-30"><ArrowDown size={12} /></button>
                     <button onClick={() => update(n.id, { options: n.options!.filter((_, k) => k !== i) })} disabled={(n.options?.length ?? 0) <= 2}
@@ -162,13 +192,10 @@ export default function FlowBuilder({ def, onChange }: { def: FlowDefinition; on
 
             {n.kind === 'action' && (
               <div className="flex flex-col gap-1.5 pl-1 text-[11px] text-slate-600">
-                <div className="flex items-center gap-1.5 flex-wrap"><span className="w-28">When done →</span>{target(n.next, (v) => update(n.id, { next: v }), n.id, 'goes to…')}</div>
+                <div className="flex items-center gap-1.5 flex-wrap"><span className="w-28">When done →</span>{target(n.next, (v) => ({ next: v }), n.id, 'goes to…')}</div>
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="w-28">If it didn’t work →</span>
-                  <select value={n.fail_next ?? ''} onChange={(e) => update(n.id, { fail_next: e.target.value || undefined })} className="rounded-md border border-slate-300 text-xs px-2 py-1 min-w-0 max-w-full">
-                    <option value="">the fix’s “Get help” step</option>
-                    {nodes.filter((x) => x.id !== n.id).map((x) => <option key={x.id} value={x.id}>{describe(x)}</option>)}
-                  </select>
+                  {target(n.fail_next, (v) => ({ fail_next: v || undefined }), n.id, 'the fix’s “Get help” step', false)}
                 </div>
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="w-28">Who can do it</span>
