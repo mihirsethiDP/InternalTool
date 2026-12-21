@@ -20,7 +20,7 @@
     { "id": "router-wps", "q": "how to connect a device to the router with WPS", "expect": { "outcome": "answer", "any": ["wps"] }, "tags": ["howto"] },
     { "id": "ups-on", "q": "how to on ups", "expect": { "outcome": "answer", "category": "UPS", "any": ["on/mute", "on button", "press and hold", "turn on"] }, "tags": ["howto", "hinglish"] },
     { "id": "ups-codes", "q": "what do the numbers on the ups screen mean when there is an error", "expect": { "outcome": "answer", "category": "UPS", "any": ["fault", "code", "error"] }, "tags": ["howto", "paraphrase"] },
-    { "id": "ups-ena", "q": "ups me ENA show kar rha hai", "expect": { "outcome": "answer", "category": "UPS", "any": ["ena", "enable"] }, "tags": ["howto", "hinglish"] },
+    { "id": "ups-ena", "q": "ups me ENA show kar rha hai", "expect": { "outcome": "answer", "category": "UPS", "any": ["ena", "enable"] }, "tags": ["howto", "hinglish", "display-code"] },
     { "id": "cod-power", "q": "COD sensor power supply and wiring", "expect": { "outcome": "answer", "category": "COD", "any": ["12 v", "12v", "power", "rs485"] }, "tags": ["howto", "sensor"] },
     { "id": "tss-cal", "q": "how do I calibrate the TSS sensor", "expect": { "outcome": "answer", "category": "TSS / MLSS", "any": ["calibrat"] }, "tags": ["howto", "sensor"] },
     { "id": "float-wire", "q": "float switch wiring connection", "expect": { "outcome": "answer", "any": ["wir", "terminal", "connect"] }, "tags": ["howto", "sensor"] },
@@ -40,6 +40,9 @@
     { "id": "orp-comm", "q": "ORP sensor not communicating with sc100 controller", "expect": { "outcome": "fix", "any": ["communicat"] }, "tags": ["fault"] },
     { "id": "flow-blank", "q": "flow meter ka display khali hai", "expect": { "outcome": "fix", "category": "Flow", "any": ["display", "power"] }, "tags": ["fault", "hinglish", "paraphrase"] },
     { "id": "ult-erratic", "q": "level sensor wrong level dikha raha hai, reading upar neeche ho rahi hai", "expect": { "outcome": "fix", "category": "Level", "any": ["erratic", "unstable"] }, "tags": ["fault", "hinglish", "paraphrase"] },
+
+    { "id": "ups-e06", "q": "ups display pe E06 aa raha hai", "expect": { "outcome": "fix", "category": "UPS", "any": ["fault"] }, "tags": ["fault", "hinglish", "display-code"] },
+    { "id": "level-updown", "q": "tank level ki reading upar niche ho rahi hai", "expect": { "outcome": "fix", "category": "Level", "any": ["erratic", "unstable"] }, "tags": ["fault", "hinglish", "paraphrase"] },
 
     { "id": "ct-ezviz", "q": "give me EZVIZ contact details", "expect": { "outcome": "contact", "any": ["ezviz"] }, "tags": ["contact"] },
     { "id": "ct-microtek", "q": "Microtek support number", "expect": { "outcome": "contact", "any": ["microtek"] }, "tags": ["contact"] },

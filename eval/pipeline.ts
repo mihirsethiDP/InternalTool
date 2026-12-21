@@ -5,7 +5,7 @@
 // no live UI, and the AI answer call can be told which retrieval to use.
 import { supabase } from '../src/lib/supabase';
 import { conversationalReply, isVagueQuery } from '../src/lib/chatIntent';
-import { isProcedureRequest, isContactRequest, contactSkillHint, isDocumentRequest, normalizeFieldPhrasing, isDefeatRequest } from '../src/lib/requestIntent';
+import { isProcedureRequest, isContactRequest, contactSkillHint, isDocumentRequest, normalizeFieldPhrasing, isDefeatRequest, displayCodes, mentionsCode, fixText } from '../src/lib/requestIntent';
 import { matchFlows, scoreFlow, fetchContacts, contactsForSkill } from '../src/lib/flows';
 import { fetchIssues, matchIssueClient, issuePlausible, issueQueueInfo } from '../src/lib/issues';
 import { loadCategories, deviceWordsFrom, namedCategory, hasSymptomWord } from '../src/lib/deviceWords';
@@ -110,13 +110,18 @@ export async function runMessage(q: string, opts: { scope?: string | null; retri
 
   const issues = await fetchIssues(scope?.categoryId ?? null);
   const clientIssue = matchIssueClient(mq, issues, dWords);
-  const flows = await matchFlows(mq, { categoryId: scope?.categoryId ?? null, modelId: scope?.modelId ?? null }, dWords);
+  const codes = displayCodes(q, dWords);
+  const flows = (await matchFlows(mq, { categoryId: scope?.categoryId ?? null, modelId: scope?.modelId ?? null }, dWords)).filter((f) => !codes.length || mentionsCode(codes, [fixText(f)]));
   const flow = flows[0] ?? null;
   const routeIssue = routeIssueId ? issues.find((i) => i.id === routeIssueId) ?? null : null;
   let issue = clientIssue ?? (routeIssue && issuePlausible(mq, routeIssue, dWords) ? routeIssue : null);
   if (issue && !clientIssue && flow && scoreFlow(mq, flow, dWords) >= 0.75) {
     const linked = await issueQueueInfo(issue.id).catch(() => null);
     if (!linked?.flows.some((f) => f.id === flow.id)) issue = null;
+  }
+  if (issue && codes.length) {
+    const linked = await issueQueueInfo(issue.id).catch(() => null);
+    if (!mentionsCode(codes, [issue.label, ...(issue.aliases ?? []), ...(linked?.flows ?? []).map(fixText)])) issue = null;
   }
   if (issue && !procedure) {
     const info = await issueQueueInfo(issue.id);

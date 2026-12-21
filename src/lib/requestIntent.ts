@@ -47,7 +47,46 @@ export function normalizeFieldPhrasing(text: string): string {
   return (text ?? '')
     .replace(/\bhow (?:to|do i|can i|should i) (on|off)\b/gi, (_m, v) => `how to turn ${v.toLowerCase()}`)
     .replace(/\b(on|off) (?:kaise|kese|kaisey)\b/gi, (_m, v) => `turn ${v.toLowerCase()} kaise`)
-    .replace(/\b(on|off) (?:karna|karne|karu|karun|kare|kre|kar)\b/gi, (_m, v) => `turn ${v.toLowerCase()}`);
+    .replace(/\b(on|off) (?:karna|karne|karu|karun|kare|kre|kar)\b/gi, (_m, v) => `turn ${v.toLowerCase()}`)
+    // "reading upar neeche ho rahi hai" = the reading goes up and down. Said
+    // in Hinglish it matched no fix unless the routing model happened to
+    // translate it ("ULT reading erratic" was hit on some runs, missed on
+    // others — test set, 2026-12-16). Spell it out before matching.
+    .replace(/\b(?:upar|uper|oopar|up)[\s-]*(?:neeche|niche|neche|nichey|down)\b/gi, 'fluctuating unstable');
+}
+
+// ---- Display codes ----
+// "ups me ENA show kar rha hai": ENA is a setting shown on the display (ECO
+// mode enabled), but the routing model read it as an error and the chat
+// walked the "Red fault light" fix. A code the operator quotes off a display
+// is specific: a fix is only right for it when that fix (or its issue) names
+// the code — E06, OL, FGP all appear in the fixes written for them. A quoted
+// code no fix mentions is a question for the manuals instead.
+// A code = a short ALL-CAPS word (ENA, OL, FGP) or letter+digits (E06, F12)
+// in the message AS TYPED. Units, common abbreviations and device words are
+// not codes; a message typed mostly in capitals has no reliable codes.
+const NOT_CODES = new Set(['OK', 'ON', 'OFF', 'AC', 'DC', 'LED', 'LCD', 'PLC', 'HMI', 'VFD', 'SMS', 'SIM', 'USB', 'IP', 'ID', 'NO', 'NC', 'RTU', 'TCP', 'WIFI', 'MCB', 'DB', 'PT', 'CT', 'NTU', 'PPM', 'MGL', 'MLSS', 'TSS', 'BOD', 'COD', 'TDS', 'ORP', 'PH', 'DO', 'UV', 'UPS', 'KVA', 'KW', 'KWH', 'HZ', 'RPM', 'STP', 'ETP', 'WTP', 'CEMS', 'DP', 'SD', 'QR', 'OTP', 'APP', 'PC', 'TV', 'AM', 'PM', 'MA', 'RS', 'IO', 'ULT', 'RO', 'EC', 'FAQ', 'PDF', 'SOP', 'AMC', 'OEM', 'HACH', 'WIKA']);
+export function displayCodes(original: string, ignore?: Set<string>): string[] {
+  const words = (original ?? '').split(/[^A-Za-z0-9]+/).filter(Boolean);
+  const letters = words.filter((w) => /[A-Za-z]{2,}/.test(w));
+  const caps = letters.filter((w) => w === w.toUpperCase());
+  if (letters.length >= 2 && caps.length / letters.length > 0.5) return []; // typed in capitals
+  const out: string[] = [];
+  for (const w of words) {
+    if (!/^(?:[A-Z]{2,4}|[A-Z]\d{1,3})$/.test(w)) continue;
+    if (NOT_CODES.has(w) || ignore?.has(w.toLowerCase())) continue;
+    if (!out.includes(w)) out.push(w);
+  }
+  return out;
+}
+/** True when any of the codes appears, as a whole word, in any of the texts. */
+export function mentionsCode(codes: string[], texts: string[]): boolean {
+  const hay = ` ${texts.join(' ').toUpperCase().replace(/[^A-Z0-9]+/g, ' ')} `;
+  return codes.some((c) => hay.includes(` ${c.toUpperCase()} `));
+}
+/** Everything a fix says: title, trigger phrases and every step's words. */
+export function fixText(f: { title: string; trigger_symptoms?: string[] | null; definition?: unknown }): string {
+  return `${f.title} ${(f.trigger_symptoms ?? []).join(' ')} ${JSON.stringify(f.definition ?? '')}`;
 }
 
 // ---- Document requests ----

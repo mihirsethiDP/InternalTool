@@ -14,7 +14,7 @@ import { SECTION_LABEL, parseSections } from '../lib/consolidated';
 import { renderMarkdown, normalizeAnswerSteps } from '../lib/markdown';
 import { stripCitationMarkers } from '../lib/text';
 import { conversationalReply, isVagueQuery } from '../lib/chatIntent';
-import { isProcedureRequest, isContactRequest, contactSkillHint, isDocumentRequest, normalizeFieldPhrasing, isDefeatRequest } from '../lib/requestIntent';
+import { isProcedureRequest, isContactRequest, contactSkillHint, isDocumentRequest, normalizeFieldPhrasing, isDefeatRequest, displayCodes, mentionsCode, fixText } from '../lib/requestIntent';
 import { flowToSteps } from '../lib/flowSteps';
 import { interpretFlowReplyLocal, flowReplyLabel, flowReplyNext, type FlowReply } from '../lib/flowReply';
 import { matchRule, type RouteMatch } from '../lib/routing';
@@ -982,8 +982,12 @@ export default function ChatDrawer({ open, onClose, seed, seedScope, onSeedConsu
       }
 
       // Best matching fix first; the others become "try the next fix".
-      const flow: DiagnosticFlow | null = flowList[0] ?? null;
-      const flowAlts: DiagnosticFlow[] = flowList.slice(1);
+      // A display code the operator quoted ("ENA", "E06") must be named by the
+      // fix; one that names a different code, or none, is not its fix.
+      const codes = displayCodes(q, deviceWords);
+      const usableFlows = codes.length ? flowList.filter((f) => mentionsCode(codes, [fixText(f)])) : flowList;
+      const flow: DiagnosticFlow | null = usableFlows[0] ?? null;
+      const flowAlts: DiagnosticFlow[] = usableFlows.slice(1);
       // A model's pick must share a symptom word with the message — the
       // light model guessed "Red fault light" for "blinking but overheating".
       const llmIssue = llmIssueRaw && issuePlausible(mq, llmIssueRaw, deviceWords) ? llmIssueRaw : null;
@@ -995,6 +999,12 @@ export default function ChatDrawer({ open, onClose, seed, seedScope, onSeedConsu
       if (issue && !clientIssue && flow && scoreFlow(mq, flow, deviceWords) >= 0.75) {
         const linked = await issueQueueInfo(issue.id).catch(() => null);
         if (!linked?.flows.some((f) => f.id === flow.id)) issue = null;
+      }
+      // Same rule for a matched problem: its label, aliases or one of its
+      // fixes must name the quoted code, or the question goes to the manuals.
+      if (issue && codes.length) {
+        const linked = await issueQueueInfo(issue.id).catch(() => null);
+        if (!mentionsCode(codes, [issue.label, ...(issue.aliases ?? []), ...(linked?.flows ?? []).map(fixText)])) issue = null;
       }
       // A procedure request skips the confirm-and-walk-through; whichever
       // guided fix matched is remembered and offered under the steps.

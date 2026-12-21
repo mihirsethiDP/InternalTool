@@ -74,3 +74,41 @@ describe('isDefeatRequest', () => {
       expect(isDefeatRequest(t)).toBe(false);
   });
 });
+
+import { displayCodes, mentionsCode, fixText } from '../requestIntent';
+
+describe('display codes (2026-12-21)', () => {
+  const devices = new Set(['ups', 'cod', 'level']);
+  it('finds a code quoted off a display', () => {
+    expect(displayCodes('ups me ENA show kar rha hai', devices)).toEqual(['ENA']);
+    expect(displayCodes('ups display pe E06 aa raha hai', devices)).toEqual(['E06']);
+    expect(displayCodes('magmeter display pe FGP alarm aa raha hai', devices)).toEqual(['FGP']);
+  });
+  it('ignores device names, units, model numbers and lower-case words', () => {
+    expect(displayCodes('UPS beeping continuously', devices)).toEqual([]);
+    expect(displayCodes('COD reading 250 PPM on the LCD', devices)).toEqual([]);
+    expect(displayCodes('Selec EM306 display blank', devices)).toEqual([]);
+    expect(displayCodes('ups me ena show kar rha hai', devices)).toEqual([]);
+  });
+  it('ignores messages typed in capitals', () => {
+    expect(displayCodes('UPS NOT WORKING RED LIGHT', devices)).toEqual([]);
+  });
+  it('a fix is right for a code only when it names it', () => {
+    const red = { title: 'Red fault light on the UPS', trigger_symptoms: ['fault code', 'E06'], definition: { nodes: [{ text: 'Note the code, e.g. E06 or OL.' }] } };
+    expect(mentionsCode(['E06'], [fixText(red)])).toBe(true);
+    expect(mentionsCode(['ENA'], [fixText(red)])).toBe(false);
+    expect(mentionsCode(['OL'], ['Overload / tripping', 'overload alarm', 'OL'])).toBe(true);
+    expect(mentionsCode(['OL'], ['control panel'])).toBe(false);
+  });
+});
+
+describe('Hinglish up-down phrasing', () => {
+  it('reads "upar neeche" as fluctuating', () => {
+    expect(normalizeFieldPhrasing('reading upar neeche ho rahi hai')).toBe('reading fluctuating unstable ho rahi hai');
+    expect(normalizeFieldPhrasing('level upar niche ho raha hai')).toContain('fluctuating unstable');
+    expect(normalizeFieldPhrasing('value up-down ho rahi hai')).toContain('fluctuating unstable');
+  });
+  it('leaves other uses of up alone', () => {
+    expect(normalizeFieldPhrasing('how to set up the router')).toBe('how to set up the router');
+  });
+});
